@@ -159,13 +159,14 @@ def create_build_repo(src_repo, tok):
 
 def mirror_source(src_repo, dest_repo, branch, tok):
     tmp = TMPDIR / ("apkbuilder-mirror-" + os.urandom(3).hex())
-    tmp.mkdir(parents=True)
     env = os.environ.copy()
     env["GIT_TERMINAL_PROMPT"] = "0"
     log("Cloning source (shallow)...")
-    subprocess.run(["git", "clone", "--depth", "1", "--branch", branch,
-                    f"https://github.com/{src_repo}.git", str(tmp)],
-                   env=env, check=True, capture_output=True)
+    r = subprocess.run(["git", "clone", "--depth", "1", "--branch", branch,
+                        f"https://github.com/{src_repo}.git", str(tmp)],
+                       env=env, capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError(f"git clone failed: {(r.stderr or r.stdout).strip()[-300:]}")
     subprocess.run(["git", "-C", str(tmp), "fetch", "--unshallow"],
                    env=env, check=False, capture_output=True)
     subprocess.run(["git", "-C", str(tmp), "remote", "add", "dest",
