@@ -197,12 +197,22 @@ def run_build(job):
         env = os.environ.copy()
         env["GIT_TERMINAL_PROMPT"] = "0"
         L.log("Cloning source (shallow)...")
-        r = subprocess.run(
-            ["git", "clone", "--depth", "1", "--branch", branch,
-             f"https://github.com/{job['repo']}.git", str(tmp)],
-            env=env, capture_output=True, text=True)
-        if r.returncode != 0:
-            raise RuntimeError("git clone failed: " + (r.stderr or "").strip()[-300:])
+        cloned = False
+        for attempt in range(1, 5):
+            if tmp and tmp.exists():
+                shutil.rmtree(tmp, ignore_errors=True)
+            r = subprocess.run(
+                ["git", "clone", "--depth", "1", "--branch", branch,
+                 f"https://github.com/{job['repo']}.git", str(tmp)],
+                env=env, capture_output=True, text=True)
+            if r.returncode == 0:
+                cloned = True
+                break
+            L.log(f"Clone attempt {attempt} failed: "
+                  f"{(r.stderr or '').strip()[-150:]}", "warn")
+            time.sleep(10)
+        if not cloned:
+            raise RuntimeError("git clone failed after 4 attempts (network?)")
         L.log("Clone OK")
 
         subprocess.run(["git", "-C", str(tmp), "fetch", "--unshallow"],
@@ -392,6 +402,7 @@ text-decoration:none;font-weight:bold}
 const $=id=>document.getElementById(id);
 $('outdir').textContent=__OUTDIR__;
 let seen=new Set();
+let jobsCache=[];
 
 async function start(){
   const repo=$('repo').value.trim();
@@ -405,12 +416,22 @@ async function start(){
   refresh();
 }
 
+async function retry(id){
+  const j=jobsCache.find(x=>x.id===id);
+  if(!j)return;
+  await fetch('/api/start',{method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({repo:j.repo,keep:j.keep_repo})});
+  refresh();
+}
+
 function esc(s){return s.replace(/&/g,'&amp;').replace(/</g,'&lt;');}
 
 async function refresh(){
   try{
     const r=await fetch('/api/jobs');
     const jobs=await r.json();
+    jobsCache=jobs;
     if(!jobs.length)return;
     $('jobs').innerHTML=jobs.map(j=>{
       const b=j.status==='running'?'b-running':j.status==='queued'?'b-queued':
@@ -420,6 +441,7 @@ async function refresh(){
         <span class="meta">branch:${esc(j.branch)} · ${esc(j.created)}</span>`;
       if(j.run_url)html+=` · <a href="${j.run_url}" target="_blank">CI logs↗</a>`;
       if(j.error)html+=`<br><span style="color:var(--red)">${esc(j.error).slice(0,200)}</span>`;
+      if(j.status==='failed')html+=`<br><button style="margin-top:6px;padding:8px;font-size:.8rem" onclick="retry('${j.id}')">🔄 Retry</button>`;
       for(const a of j.apks||[])
         html+=`<a class="apk-link" href="/download?path=${encodeURIComponent(a.path)}">
                📱 ${esc(a.name)} (${a.size_mb} MB)</a>`;
