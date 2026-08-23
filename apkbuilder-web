@@ -1,0 +1,554 @@
+#!/data/data/com.termux/files/usr/bin/env python3
+"""
+apkbuilder-web — Web UI for building Android APKs from GitHub repos.
+Runs a local web server on port 8080; build jobs run on GitHub Actions.
+"""
+import base64
+import json
+import os
+import queue
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+import urllib.error
+import zipfile
+from datetime import datetime
+from pathlib import Path
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse, parse_qs
+
+IS_TERMUX = "com.termux" in os.environ.get("PREFIX", "") or "TERMUX_VERSION" in os.environ
+HOME = Path.home()
+OUTDIR = (HOME / "storage" / "downloads"
+          if IS_TERMUX and (HOME / "storage").exists()
+          else HOME / "apkbuilder" / "apks")
+TMPDIR = Path(os.environ.get("TMPDIR")
+              or ((os.environ.get("PREFIX", "/data/data/com.termux/files/usr") + "/tmp")
+                  if IS_TERMUX else "/tmp"))
+API = "https://api.github.com"
+
+WORKFLOW_YAML = """name: APK Build
+on:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: nttld/setup-ndk@v1
+        id: ndk
+        with:
+          ndk-version: r27c
+        continue-on-error: true
+      - name: Build debug APKs
+        run: |
+          export ANDROID_HOME=/usr/local/lib/android/sdk
+          if [ -f ./gradlew ] && [ -f ./gradle/wrapper/gradle-wrapper.jar ]; then
+            chmod +x ./gradlew
+            GRADLE="./gradlew"
+          else
+            echo "Wrapper incomplete; using Gradle 8.13 directly"
+            curl -sL https://services.gradle.org/distributions/gradle-8.13-bin.zip -o /tmp/g.zip
+            unzip -q /tmp/g.zip -d /opt
+            GRADLE="/opt/gradle-8.13/bin/gradle"
+          fi
+          $GRADLE assembleDebug --no-daemon --stacktrace || \\
+            $GRADLE assembleRelease --no-daemon --stacktrace
+      - name: Locate and upload APKs
+        run: |
+          mkdir -p apks-out
+          find . -path "*/outputs/apk*" -name "*.apk" -exec cp {} apks-out/ ";" || true
+          ls -la apks-out/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apks
+          path: apks-out/*.apk
+          if-no-files-found: error
+"""
+
+
+# ───────────────────────────── Logging ──────────────────────────────
+class JobLog:
+    """Thread-safe log buffer for one job."""
+
+    def __init__(self, job_id):
+        self.job_id = job_id
+        self.lines = []
+        self.lock = threading.Lock()
+
+    def log(self, msg, level="info"):
+        ts = datetime.now().strftime("%H:%M:%S")
+        with self.lock:
+            self.lines.append({"t": ts, "level": level, "msg": str(msg)})
+
+    def get_all(self):
+        with self.lock:
+            return list(self.lines)
+
+    def tail(self, n=200):
+        return self.get_all()[-n:]
+
+
+JOBS = {}  # job_id -> dict {status, repo, branch, log, apk, error, created, finished}
+JOBS_LOCK = threading.Lock()
+
+
+def new_job(repo, branch, keep_repo):
+    jid = datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + os.urandom(2).hex()
+    job = {
+        "id": jid,
+        "repo": repo,
+        "branch": branch or "(default)",
+        "keep_repo": keep_repo,
+        "status": "queued",
+        "log": JobLog(jid),
+        "apks": [],
+        "error": None,
+        "created": datetime.now().isoformat(timespec="seconds"),
+        "finished": None,
+        "run_url": None,
+    }
+    with JOBS_LOCK:
+        JOBS[jid] = job
+    return job
+
+
+# ─────────────────────────── GitHub helpers ─────────────────────────
+def gh(*args):
+    r = subprocess.run(["gh"] + list(args), capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError(r.stderr.strip() or f"gh {' '.join(args[:2])} failed")
+    return r.stdout
+
+
+def token():
+    r = subprocess.run(["gh", "auth", "token"], capture_output=True, text=True)
+    tok = r.stdout.strip()
+    if not tok:
+        raise RuntimeError("Not authenticated. Run: gh auth login")
+    return tok
+
+
+def api(method, path, tok, body=None):
+    req = urllib.request.Request(API + path, method=method)
+    req.add_header("Authorization", f"Bearer {tok}")
+    req.add_header("Accept", "application/vnd.github+json")
+    data = json.dumps(body).encode() if body else None
+    try:
+        with urllib.request.urlopen(req, data=data, timeout=60) as r:
+            p = r.read()
+            return json.loads(p) if p else {}
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"GitHub API {method} {path} -> {e.code}: {e.read().decode()[:200]}")
+
+
+def normalize_repo(url):
+    url = url.strip().rstrip("/").replace(".git", "")
+    m = re.match(r"^(?:https?://)?(?:www\.)?github\.com/([\w.-]+)/([\w.-]+)$", url)
+    if m:
+        return f"{m.group(1)}/{m.group(2)}"
+    if re.match(r"^[\w.-]+/[\w.-]+$", url):
+        return url
+    raise ValueError(f"Not a GitHub repo: {url}")
+
+
+# ─────────────────────────── Build worker ───────────────────────────
+def run_build(job):
+    L = job["log"]
+    tok = None
+    dest = None
+    tmp = None
+    try:
+        L.log(f"=== Build started for {job['repo']} ===", "head")
+        tok = token()
+        L.log("GitHub authentication OK")
+
+        # default branch resolution
+        branch = job["branch"]
+        if branch in ("(default)", "auto", "", "n", "no"):
+            info = api("GET", f"/repos/{job['repo']}", tok)
+            branch = info.get("default_branch", "main")
+            L.log(f"Using default branch: {branch}")
+            job["branch"] = branch
+
+        user = gh("api", "user", "--jq", ".login").strip()
+        L.log(f"Logged in as {user}")
+
+        # create temp repo
+        name = job["repo"].split("/")[-1]
+        suffix = os.urandom(3).hex()
+        dest = f"{user}/{name}-apkbuild-{suffix}"
+        L.log(f"Creating temporary repo {dest} ...")
+        api("POST", "/user/repos", tok, body={
+            "name": f"{name}-apkbuild-{suffix}", "private": False,
+            "description": f"CI build of {job['repo']} (by apkbuilder-web)"})
+        job["run_url"] = f"https://github.com/{dest}/actions"
+
+        # mirror source
+        tmp = TMPDIR / f"apk-mirror-{suffix}"
+        env = os.environ.copy()
+        env["GIT_TERMINAL_PROMPT"] = "0"
+        L.log("Cloning source (shallow)...")
+        r = subprocess.run(
+            ["git", "clone", "--depth", "1", "--branch", branch,
+             f"https://github.com/{job['repo']}.git", str(tmp)],
+            env=env, capture_output=True, text=True)
+        if r.returncode != 0:
+            raise RuntimeError("git clone failed: " + (r.stderr or "").strip()[-300:])
+        L.log("Clone OK")
+
+        subprocess.run(["git", "-C", str(tmp), "fetch", "--unshallow"],
+                       env=env, check=False, capture_output=True)
+        subprocess.run(["git", "-C", str(tmp), "remote", "add", "dest",
+                        f"https://x-access-token:{tok}@github.com/{dest}.git"],
+                       check=True, capture_output=True)
+
+        L.log("Pushing source to build repo...")
+        for attempt in range(1, 5):
+            r = subprocess.run(["git", "-C", str(tmp), "push", "dest",
+                                f"{branch}:{branch}", "--force"],
+                               env=env, capture_output=True, text=True)
+            if r.returncode == 0:
+                break
+            L.log(f"Push attempt {attempt} failed: {(r.stderr or '').strip()[-150:]}", "warn")
+            time.sleep(10)
+        else:
+            raise RuntimeError("git push failed after retries.")
+        L.log("Source pushed")
+        shutil.rmtree(tmp, ignore_errors=True)
+        tmp = None
+
+        # workflow
+        L.log("Adding build workflow...")
+        content = base64.b64encode(WORKFLOW_YAML.encode()).decode()
+        api("PUT", f"/repos/{dest}/contents/.github/workflows/apkbuilder.yml",
+            tok, body={"message": "ci: add apkbuilder workflow",
+                       "content": content, "branch": branch})
+
+        # dispatch
+        L.log("Dispatching CI build...")
+        for attempt in range(6):
+            r = subprocess.run(
+                ["gh", "api", "-X", "POST",
+                 f"/repos/{dest}/actions/workflows/apkbuilder.yml/dispatches",
+                 "-f", f"ref={branch}"], capture_output=True, text=True)
+            if r.returncode == 0:
+                break
+            time.sleep(15)
+        else:
+            raise RuntimeError("Could not dispatch workflow.")
+        L.log("Build dispatched — waiting for GitHub Actions...", "head")
+
+        # poll
+        run_id, conclusion = None, None
+        start = time.time()
+        last_status = ""
+        while time.time() - start < 3600:
+            out = subprocess.run(
+                ["gh", "api",
+                 f"/repos/{dest}/actions/runs?event=workflow_dispatch&per_page=1",
+                 "--jq", ".workflow_runs[0] | [.id,.status,.conclusion] | @tsv"],
+                capture_output=True, text=True).stdout.strip()
+            rid, status, concl = (out.split("\t") + ["", ""])[:3]
+            if rid != run_id:
+                run_id = rid
+                job["run_url"] = f"https://github.com/{dest}/actions/runs/{rid}"
+                L.log(f"Run ID: {rid}")
+            if f"{status}/{concl}" != last_status:
+                last_status = f"{status}/{concl}"
+                L.log(f"Status: {status}" + (f" ({concl})" if concl else ""))
+            if status == "completed":
+                conclusion = concl
+                break
+            time.sleep(20)
+
+        if conclusion != "success":
+            raise RuntimeError(
+                f"Build {conclusion}. Logs: https://github.com/{dest}/actions/runs/{run_id}")
+
+        L.log("Build SUCCESS ✓", "good")
+
+        # artifacts
+        arts = api("GET", f"/repos/{dest}/actions/runs/{run_id}/artifacts", tok)["artifacts"]
+        if not arts:
+            raise RuntimeError("No artifacts produced.")
+        OUTDIR.mkdir(parents=True, exist_ok=True)
+        for art in arts:
+            zpath = TMPDIR / f"{job['id']}-{art['name']}.zip"
+            L.log(f"Downloading artifact {art['name']} ...")
+            ok = False
+            for attempt in range(1, 5):
+                with open(zpath, "wb") as f:
+                    rr = subprocess.run(
+                        ["gh", "api",
+                         f"/repos/{dest}/actions/artifacts/{art['id']}/zip"],
+                        stdout=f, stderr=subprocess.PIPE)
+                if rr.returncode == 0 and zpath.stat().st_size > 0:
+                    ok = True
+                    break
+                L.log(f"Download attempt {attempt} failed: "
+                      f"{rr.stderr.decode()[:120]}", "warn")
+                time.sleep(10)
+            if not ok:
+                raise RuntimeError("Artifact download failed.")
+
+            extract = TMPDIR / f"extract-{job['id']}"
+            with zipfile.ZipFile(zpath) as z:
+                z.extractall(extract)
+            for apk in extract.rglob("*.apk"):
+                final = OUTDIR / apk.name
+                shutil.move(str(apk), final)
+                mb = final.stat().st_size / 1e6
+                job["apks"].append({"path": str(final), "size_mb": round(mb, 1),
+                                    "name": final.name})
+                L.log(f"APK saved: {final.name} ({mb:.1f} MB)", "good")
+            zpath.unlink(missing_ok=True)
+            shutil.rmtree(extract, ignore_errors=True)
+
+        job["status"] = "success"
+
+    except Exception as e:
+        job["status"] = "failed"
+        job["error"] = str(e)
+        job["log"].log(f"FATAL: {e}", "bad")
+    finally:
+        if tmp and tmp.exists():
+            shutil.rmtree(tmp, ignore_errors=True)
+        if dest and not job["keep_repo"]:
+            job["log"].log("Deleting temporary repo...")
+            subprocess.run(["gh", "repo", "delete", dest, "--yes"], capture_output=True)
+        job["finished"] = datetime.now().isoformat(timespec="seconds")
+        job["log"].log("=== Build finished ===", "head")
+
+
+# ─────────────────────────── HTTP server ────────────────────────────
+HTML = """<!DOCTYPE html>
+<html><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>APK Builder</title>
+<style>
+:root{--bg:#0d1117;--card:#161b22;--edge:#30363d;--fg:#e6edf3;--dim:#8b949e;
+--acc:#238636;--blue:#58a6ff;--red:#f85149;--yel:#d29922}
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:var(--bg);color:var(--fg);font-family:monospace;padding:16px;
+max-width:720px;margin:auto}
+h1{font-size:1.3rem;margin-bottom:4px}
+.sub{color:var(--dim);font-size:.75rem;margin-bottom:16px}
+.card{background:var(--card);border:1px solid var(--edge);border-radius:10px;
+padding:14px;margin-bottom:14px}
+label{display:block;font-size:.75rem;color:var(--dim);margin:8px 0 4px}
+input[type=text]{width:100%;padding:10px;background:#0d1117;color:var(--fg);
+border:1px solid var(--edge);border-radius:8px;font-family:inherit;font-size:.9rem}
+input:focus{outline:1px solid var(--blue)}
+button{width:100%;padding:12px;margin-top:12px;background:var(--acc);
+color:#fff;border:0;border-radius:8px;font-weight:bold;font-size:1rem;
+font-family:inherit}
+button:disabled{opacity:.5}
+.row{display:flex;gap:8px;align-items:center;margin-top:8px;font-size:.85rem}
+h2{font-size:.9rem;margin-bottom:8px}
+.job{border:1px solid var(--edge);border-radius:8px;padding:10px;
+margin-bottom:10px;font-size:.8rem}
+.job .meta{color:var(--dim)}
+.badge{float:right;padding:2px 8px;border-radius:10px;font-size:.7rem;font-weight:bold}
+.b-queued{background:#30363d}.b-running{background:#1f6feb}
+.b-success{background:var(--acc)}.b-failed{background:var(--red)}
+.logbox{background:#010409;border:1px solid var(--edge);border-radius:8px;
+margin-top:8px;padding:8px;height:220px;overflow-y:auto;font-size:.72rem;
+white-space:pre-wrap;word-break:break-all}
+.l-info{color:var(--fg)}.l-warn{color:var(--yel)}.l-bad{color:var(--red)}
+.l-good{color:#3fb950}.l-head{color:var(--blue);font-weight:bold}
+a{color:var(--blue)}
+.apk-link{display:block;margin-top:6px;padding:8px;background:#1f6feb22;
+border:1px solid var(--blue);border-radius:6px;text-align:center;
+text-decoration:none;font-weight:bold}
+</style></head><body>
+<h1>🛠 APK Builder</h1>
+<div class="sub">GitHub Actions CI builds · works from Termux · no local SDK needed</div>
+
+<div class="card">
+  <h2>New build</h2>
+  <label>GitHub repo (URL or owner/name)</label>
+  <input type="text" id="repo" placeholder="https://github.com/LGLTeam/Android-Mod-Menu">
+  <div class="row"><input type="checkbox" id="keep"> <span for="keep">Keep temp repo on GitHub</span></div>
+  <button id="go" onclick="start()">🔨 Build APK</button>
+  <div class="row"><a href="#" onclick="dl();return false">⬇ Download latest APK folder location: </a><code id="outdir"></code></div>
+</div>
+
+<div class="card">
+  <h2>Jobs</h2>
+  <div id="jobs"><i>No builds yet.</i></div>
+</div>
+
+<script>
+const $=id=>document.getElementById(id);
+$('outdir').textContent=__OUTDIR__;
+let seen=new Set();
+
+async function start(){
+  const repo=$('repo').value.trim();
+  if(!repo){alert('Enter a repo URL');return;}
+  $('go').disabled=true;
+  await fetch('/api/start',{method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({repo,keep:$('keep').checked})});
+  $('repo').value='';
+  $('go').disabled=false;
+  refresh();
+}
+
+function esc(s){return s.replace(/&/g,'&amp;').replace(/</g,'&lt;');}
+
+async function refresh(){
+  try{
+    const r=await fetch('/api/jobs');
+    const jobs=await r.json();
+    if(!jobs.length)return;
+    $('jobs').innerHTML=jobs.map(j=>{
+      const b=j.status==='running'?'b-running':j.status==='queued'?'b-queued':
+              j.status==='success'?'b-success':'b-failed';
+      let html=`<div class="job"><b>${esc(j.repo)}</b>
+        <span class="badge ${b}">${j.status.toUpperCase()}</span><br>
+        <span class="meta">branch:${esc(j.branch)} · ${esc(j.created)}</span>`;
+      if(j.run_url)html+=` · <a href="${j.run_url}" target="_blank">CI logs↗</a>`;
+      if(j.error)html+=`<br><span style="color:var(--red)">${esc(j.error).slice(0,200)}</span>`;
+      for(const a of j.apks||[])
+        html+=`<a class="apk-link" href="/download?path=${encodeURIComponent(a.path)}">
+               📱 ${esc(a.name)} (${a.size_mb} MB)</a>`;
+      const showLog=j.status!=='success';
+      html+=`<details${showLog?' open':''}><summary style="cursor:pointer;color:var(--dim)">log</summary>
+             <div class="logbox" id="log-${j.id}"></div></details></div>`;
+      return html;}).join('');
+    // live logs for active jobs
+    for(const j of jobs){
+      if(j.status==='running'||j.status==='queued'){
+        const lr=await fetch(`/api/log?id=${j.id}`);
+        const lines=(await lr.json()).slice(-100);
+        const el=$('log-'+j.id);
+        if(el)el.innerHTML=lines.map(l=>
+          `<span class="l-${l.level}">[${l.t}] ${esc(l.msg)}</span>`).join('\\n');
+        el&&(el.scrollTop=el.scrollHeight);
+      }
+    }
+  }catch(e){}
+}
+refresh();
+setInterval(refresh,4000);
+</script>
+</body></html>"""
+
+
+class Handler(BaseHTTPRequestHandler):
+    def _send(self, code, body, ctype="application/json"):
+        data = body.encode() if isinstance(body, str) else body
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        u = urlparse(self.path)
+        if u.path == "/" or u.path == "/index.html":
+            self._send(200, HTML.replace("__OUTDIR__", str(OUTDIR)),
+                       "text/html; charset=utf-8")
+        elif u.path == "/api/jobs":
+            with JOBS_LOCK:
+                jobs = sorted(JOBS.values(),
+                              key=lambda j: j["created"], reverse=True)
+                payload = [{k: v for k, v in j.items() if k != "log"}
+                           for j in jobs]
+            self._send(200, json.dumps(payload))
+        elif u.path == "/api/log":
+            qs = parse_qs(u.query)
+            jid = (qs.get("id") or [""])[0]
+            with JOBS_LOCK:
+                job = JOBS.get(jid)
+            self._send(200, json.dumps(job["log"].tail(300) if job else []))
+        elif u.path == "/download":
+            qs = parse_qs(u.query)
+            p = Path((qs.get("path") or [""])[0])
+            # only serve files inside OUTDIR
+            if not str(p.resolve()).startswith(str(OUTDIR.resolve())) or not p.exists():
+                self._send(404, '{"err":"not found"}')
+                return
+            ctype = "application/vnd.android.package-archive"
+            data = p.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Disposition",
+                             f'attachment; filename="{p.name}"')
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        else:
+            self._send(404, '{"err":"not found"}')
+
+    def do_POST(self):
+        u = urlparse(self.path)
+        if u.path == "/api/start":
+            n = int(self.headers.get("Content-Length", 0))
+            body = json.loads(self.rfile.read(n) or b"{}")
+            try:
+                repo = normalize_repo(body.get("repo", ""))
+            except ValueError as e:
+                self._send(400, json.dumps({"err": str(e)}))
+                return
+            job = new_job(repo, "", bool(body.get("keep")))
+            threading.Thread(target=run_build, args=(job,), daemon=True).start()
+            self._send(200, json.dumps({"id": job["id"]}))
+        else:
+            self._send(404, '{"err":"not found"}')
+
+    def log_message(self, *a):
+        pass  # silence request logging
+
+
+def main():
+    check = subprocess.run(["gh", "auth", "token"], capture_output=True, text=True)
+    print("┌──────────────────────────────────────────┐")
+    print("│   🛠  APK BUILDER — web UI               │")
+    print("└──────────────────────────────────────────┘")
+    if check.returncode != 0 or not check.stdout.strip():
+        print("[!] WARNING: not logged into GitHub. Run 'gh auth login' first.")
+    else:
+        print(f"[+] GitHub auth OK")
+
+    port = int(sys.argv[1]) if len(sys.argv) > 1 else 8080
+    srv = ThreadingHTTPServer(("0.0.0.0", port), Handler)
+    print(f"[+] Output dir : {OUTDIR}")
+    print(f"[+] Local URL  : http://localhost:{port}")
+    # LAN IP
+    ip = None
+    try:
+        s = subprocess.run(
+            ["ip", "-4", "addr", "show"], capture_output=True, text=True)
+        m = re.search(r"inet (\d+\.\d+\.\d+\.\d+)", s.stdout)
+        if m and m.group(1) != "127.0.0.1":
+            ip = m.group(1)
+    except Exception:
+        pass
+    if IS_TERMUX:
+        print(f"[+] From browser on this phone: http://localhost:{port}")
+        if ip:
+            print(f"[+] From another device (same WiFi): http://{ip}:{port}")
+    else:
+        if ip:
+            print(f"[+] LAN URL    : http://{ip}:{port}")
+    print("[+] Ctrl+C to stop")
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        print("\nBye!")
+
+
+if __name__ == "__main__":
+    main()
