@@ -1,0 +1,336 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>APK Builder</title>
+<style>
+:root{
+  --bg:#080b12;--bg2:#0d1220;
+  --card:rgba(255,255,255,.035);--card2:rgba(255,255,255,.06);
+  --edge:rgba(255,255,255,.08);--edge2:rgba(255,255,255,.16);
+  --fg:#e8edf7;--dim:#69738c;--dim2:#98a2bd;
+  --acc:#6d5ae8;--acc2:#4f9dff;--good:#34d399;--bad:#fb6a87;--warn:#fbbf24;
+}
+*{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
+body{
+  font-family:-apple-system,'SF Pro Display','Inter','Segoe UI',system-ui,sans-serif;
+  background:
+    radial-gradient(1000px 600px at 85% -10%, rgba(109,90,232,.16), transparent 60%),
+    radial-gradient(800px 500px at 0% 110%, rgba(79,157,255,.10), transparent 55%),
+    linear-gradient(180deg,var(--bg),var(--bg2));
+  min-height:100vh;color:var(--fg);
+  -webkit-font-smoothing:antialiased;
+}
+.wrap{max-width:680px;margin:0 auto;padding:28px 20px 80px}
+
+/* header */
+header{display:flex;align-items:center;gap:12px;margin-bottom:30px}
+.logo{width:40px;height:40px;border-radius:13px;
+  background:linear-gradient(135deg,#6d5ae8,#3d7dff);
+  display:flex;align-items:center;justify-content:center;font-size:1.15rem;
+  box-shadow:0 4px 24px rgba(109,90,232,.35)}
+h1{font-size:1.05rem;font-weight:700;letter-spacing:.3px}
+.sub{font-size:.72rem;color:var(--dim);margin-top:1px}
+
+/* cards */
+.card{background:var(--card);border:1px solid var(--edge);
+  border-radius:18px;padding:20px;margin-bottom:18px;
+  backdrop-filter:blur(20px)}
+.card h2{font-size:.78rem;text-transform:uppercase;letter-spacing:1.2px;
+  color:var(--dim2);margin-bottom:14px;font-weight:600}
+
+/* tabs */
+.seg{display:flex;background:var(--bg2);border:1px solid var(--edge);
+  border-radius:12px;padding:4px;margin-bottom:16px}
+.seg button{flex:1;padding:9px;border:0;border-radius:9px;background:transparent;
+  color:var(--dim);font-family:inherit;font-size:.82rem;font-weight:600;cursor:pointer;
+  transition:.18s}
+.seg button.on{background:var(--acc);color:#fff;
+  box-shadow:0 2px 12px rgba(109,90,232,.4)}
+
+/* inputs */
+input[type=text]{width:100%;padding:13px 15px;background:rgba(0,0,0,.3);
+  border:1px solid var(--edge);border-radius:12px;color:var(--fg);
+  font-family:inherit;font-size:.92rem;outline:none;transition:border .15s}
+input[type=text]:focus{border-color:var(--acc)}
+input::placeholder{color:var(--dim)}
+
+/* dropzone */
+.drop{border:1.5px dashed var(--edge2);border-radius:14px;padding:26px 16px;
+  text-align:center;cursor:pointer;transition:.18s;margin-bottom:4px}
+.drop:hover,.drop.over{border-color:var(--acc);background:rgba(109,90,232,.07)}
+.drop .ic{font-size:1.6rem;margin-bottom:8px}
+.drop .t1{font-size:.88rem;font-weight:600}
+.drop .t2{font-size:.72rem;color:var(--dim);margin-top:3px}
+.finfo{display:none;align-items:center;gap:10px;padding:11px 14px;
+  background:rgba(52,211,153,.08);border:1px solid rgba(52,211,153,.25);
+  border-radius:12px;font-size:.82rem;margin-bottom:4px}
+.finfo.show{display:flex}
+.finfo .nm{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+  color:var(--good)}
+
+/* primary button */
+.cta{width:100%;padding:14px;margin-top:14px;border:0;border-radius:13px;
+  background:linear-gradient(135deg,#6d5ae8,#4a36d8);color:#fff;
+  font-family:inherit;font-size:.95rem;font-weight:700;cursor:pointer;
+  box-shadow:0 4px 20px rgba(109,90,232,.35);transition:.18s}
+.cta:hover{transform:translateY(-1px);box-shadow:0 6px 26px rgba(109,90,232,.45)}
+.cta:disabled{opacity:.45;cursor:not-allowed;transform:none}
+
+/* jobs */
+.job{background:var(--bg2);border:1px solid var(--edge);border-radius:16px;
+  padding:15px 16px;margin-bottom:12px;animation:in .25s ease}
+@keyframes in{from{opacity:0;transform:translateY(6px)}to{opacity:1}}
+.jtop{display:flex;align-items:center;gap:9px}
+.jrepo{font-weight:650;font-size:.92rem;overflow:hidden;text-overflow:ellipsis;
+  white-space:nowrap;flex:1}
+.badge{padding:3px 10px;border-radius:20px;font-size:.62rem;font-weight:700;
+  letter-spacing:.6px;flex-shrink:0}
+.b-queued{background:#252c42;color:#98a2bd}
+.b-running{background:rgba(79,157,255,.15);color:var(--acc2)}
+.b-success{background:rgba(52,211,153,.15);color:var(--good)}
+.b-failed{background:rgba(251,106,135,.15);color:var(--bad)}
+.jmeta{font-size:.7rem;color:var(--dim);margin-top:5px;display:flex;gap:8px;
+  flex-wrap:wrap;align-items:center}
+.jmeta a{color:var(--acc2);text-decoration:none}
+.jerr{margin-top:8px;font-size:.75rem;color:var(--bad);
+  background:rgba(251,106,135,.08);padding:8px 11px;border-radius:9px}
+.retry{margin-top:9px;padding:8px 16px;border:0;border-radius:10px;
+  background:var(--card2);color:var(--fg);font-family:inherit;font-size:.78rem;
+  font-weight:600;cursor:pointer}
+.apklink{display:flex;align-items:center;gap:9px;margin-top:9px;padding:10px 14px;
+  background:rgba(52,211,153,.07);border:1px solid rgba(52,211,153,.3);
+  border-radius:11px;text-decoration:none;color:var(--good);font-weight:650;
+  font-size:.84rem;transition:.15s}
+.apklink:hover{background:rgba(52,211,153,.14)}
+.apklink .sz{margin-left:auto;font-size:.68rem;color:var(--dim);font-weight:400}
+.logbox{margin-top:10px;background:#04070e;border:1px solid var(--edge);
+  border-radius:11px;padding:11px;height:190px;overflow-y:auto;
+  font-family:'SF Mono',ui-monospace,Menlo,monospace;font-size:.66rem;line-height:1.65;
+  white-space:pre-wrap;word-break:break-all}
+.l-info{color:#a8b3cf}.l-warn{color:var(--warn)}.l-bad{color:var(--bad)}
+.l-good{color:var(--good)}.l-head{color:var(--acc2);font-weight:700}
+details summary{cursor:pointer;font-size:.72rem;color:var(--dim);user-select:none;
+  padding-top:8px;list-style:none}
+details summary::marker{display:none}
+.empty{text-align:center;padding:34px 16px;color:var(--dim);font-size:.84rem}
+.empty .ic{font-size:2rem;display:block;margin-bottom:10px;opacity:.5}
+
+/* token row */
+.tokrow{display:flex;align-items:center;gap:10px}
+.tokdot{width:8px;height:8px;border-radius:50%;flex-shrink:0}
+.tokok{background:var(--good);box-shadow:0 0 8px var(--good)}
+.tokeno{background:var(--bad)}
+.tokrow input{flex:1}
+footer{text-align:center;font-size:.68rem;color:var(--dim);margin-top:34px}
+.spin{display:inline-block;width:13px;height:13px;border:2px solid var(--edge2);
+  border-top-color:var(--acc);border-radius:50%;animation:sp .7s linear infinite;
+  vertical-align:-2px;margin-right:7px}
+@keyframes sp{to{transform:rotate(360deg)}}
+@media(min-width:560px){.wrap{padding:40px 24px 90px}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="logo">🔨</div>
+    <div><h1>APK Builder</h1><div class="sub">GitHub Actions CI · no local SDK needed</div></div>
+  </header>
+
+  <div class="tokrow card" style="padding:13px 16px;margin-bottom:18px">
+    <span class="tokdot tokeno" id="tokdot"></span>
+    <input type="text" id="tokin" placeholder="GitHub token (ghp_… or github_pat_…) — repo + workflow scopes">
+    <button class="retry" id="tokbtn" onclick="saveToken()" style="margin:0">Save</button>
+  </div>
+
+  <div class="card">
+    <div class="seg">
+      <button class="on" id="seg-gh" onclick="setSrc('gh')">GitHub repo</button>
+      <button id="seg-zip" onclick="setSrc('zip')">Upload zip</button>
+    </div>
+
+    <div id="pane-gh">
+      <input type="text" id="repo" placeholder="https://github.com/owner/repo">
+      <button class="cta" id="go" onclick="start()">Build APK ⚡</button>
+    </div>
+
+    <div id="pane-zip" style="display:none">
+      <div class="drop" id="drop" onclick="$('zipfile').click()">
+        <div class="ic">📦</div>
+        <div class="t1">Drop your source zip here</div>
+        <div class="t2">or tap to choose · must contain build.gradle or project root</div>
+      </div>
+      <input type="file" id="zipfile" accept=".zip" style="display:none">
+      <div class="finfo" id="finfo"><span>📦</span><span class="nm" id="fname"></span></div>
+      <button class="cta" id="goup" onclick="startZip()" disabled>Build APK from zip ⚡</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Build queue</h2>
+    <div id="jobs"><div class="empty"><span class="ic">🛠️</span>No builds yet.<br>Paste a repo URL above to get started.</div></div>
+  </div>
+
+  <div class="card" id="apkcard" style="display:none">
+    <h2>Downloaded APKs</h2>
+    <div id="apks"></div>
+  </div>
+
+  <footer>Builds run free on GitHub Actions public runners · v2</footer>
+</div>
+
+<script>
+const $=id=>document.getElementById(id);
+let src='gh', zipFile=null, pollTimer=null;
+
+function setSrc(s){
+  src=s;
+  $('seg-gh').classList.toggle('on',s==='gh');
+  $('seg-zip').classList.toggle('on',s==='zip');
+  $('pane-gh').style.display=s==='gh'?'block':'none';
+  $('pane-zip').style.display=s==='zip'?'block':'none';
+}
+
+/* ---- file picker + drag/drop ---- */
+const drop=$('drop'), zf=$('zipfile');
+zf.addEventListener('change',()=>gotFile(zf.files[0]));
+['dragover','dragenter'].forEach(ev=>drop.addEventListener(ev,e=>{
+  e.preventDefault();drop.classList.add('over');}));
+['dragleave','drop'].forEach(ev=>drop.addEventListener(ev,e=>{
+  e.preventDefault();drop.classList.remove('over');}));
+drop.addEventListener('drop',e=>gotFile(e.dataTransfer.files[0]));
+
+function gotFile(f){
+  if(!f)return;
+  if(!f.name.endsWith('.zip'))return alert('Please choose a .zip file');
+  if(f.size>200*1024*1024)return alert('Max size is 200 MB');
+  zipFile=f;
+  $('fname').textContent=f.name+' ('+(f.size/1048576).toFixed(1)+' MB)';
+  $('finfo').classList.add('show');
+  $('goup').disabled=false;
+}
+
+/* ---- api ---- */
+async function api(path,body){
+  const opt=body?{method:'POST',body}:undefined;
+  const r=await fetch(path,opt);
+  const j=await r.json().catch(()=>({err:'bad response'}));
+  if(j.err)throw new Error(j.err);
+  return j;
+}
+
+function esc(s){return String(s??'').replace(/&/g,'&amp;').replace(/</g,'&lt;');}
+
+/* ---- start builds ---- */
+async function start(){
+  if(src==='gh'){
+    const repo=$('repo').value.trim();
+    if(!repo)return alert('Enter a GitHub repo URL');
+    try{
+      await api('/api/start',JSON.stringify({type:'gh',repo}));
+      $('repo').value='';
+    }catch(e){alert(e.message)}
+  }
+  refresh();
+}
+
+async function startZip(){
+  if(!zipFile)return;
+  $('goup').disabled=true;$('goup').innerHTML='<span class="spin"></span>Uploading…';
+  try{
+    const up=await fetch('/api/upload',{method:'POST',body:zipFile});
+    const uj=await up.json();
+    if(uj.err)throw new Error(uj.err);
+    await api('/api/start',JSON.stringify({type:'zip',upload_id:uj.id,name:uj.name}));
+    zipFile=null;$('finfo').classList.remove('show');$('goup').disabled=true;
+    $('goup').textContent='Build APK from zip ⚡';
+    refresh();
+  }catch(e){alert(e.message);$('goup').disabled=false;
+    $('goup').textContent='Build APK from zip ⚡';}
+}
+
+async function retry(id){
+  const j=(await fetch('/api/jobs').then(r=>r.json())).find(x=>x.id===id);
+  if(!j)return;
+  await api('/api/start',JSON.stringify(
+    j.src_type==='zip'?{type:'zip',upload_id:j.upload_id,name:j.repo}:{type:'gh',repo:j.repo_raw}));
+  refresh();
+}
+
+/* ---- token ---- */
+async function saveToken(){
+  const t=$('tokin').value.trim();if(!t)return alert('Paste a token first');
+  try{const r=await api('/api/token',JSON.stringify({token:t}));
+    toast('✓ Saved — logged in as '+r.login);}catch(e){toast('✗ '+e.message)}
+  checkToken();
+}
+async function checkToken(){
+  try{
+    const s=await fetch('/api/token-status').then(r=>r.json());
+    $('tokdot').className='tokdot '+(s.set?'tokok':'tokeno');
+    if(s.login)$('tokin').placeholder='Token saved ('+s.login+')';
+  }catch(e){}
+}
+
+/* ---- rendering ---- */
+let jobsCache=[];
+async function refresh(){
+  try{
+    const jobs=await fetch('/api/jobs').then(r=>r.json());
+    jobsCache=jobs;
+    if(!jobs.length){$('jobs').innerHTML=
+      '<div class="empty"><span class="ic">🛠️</span>No builds yet.<br>Paste a repo URL above.</div>';
+    } else {
+      $('jobs').innerHTML=jobs.map(j=>{
+        let h=`<div class="jtop"><span class="jrepo">${esc(j.repo)}</span>
+          <span class="badge b-${j.status}">${j.status.toUpperCase()}</span></div>
+          <div class="jmeta">${esc(j.branch||'')} · ${esc(j.created)}`+
+          (j.run_url?` · <a href="${j.run_url}" target="_blank">CI logs ↗</a>`:'')+`</div>`;
+        if(j.error)h+=`<div class="jerr">${esc(j.error).slice(0,260)}</div>`;
+        if(j.status==='failed')
+          h+=`<button class="retry" onclick="retry('${j.id}')">🔄 Retry</button>`;
+        for(const a of j.apks||[])
+          h+=`<a class="apklink" href="/download?path=${encodeURIComponent(a.path)}">
+              📱 ${esc(a.name)}<span class="sz">${a.size_mb} MB</span></a>`;
+        const active=j.status==='running'||j.status==='queued';
+        h+=`<details${active?' open':''}><summary>${active?'▸ live log':'▸ log'}</summary>
+            <div class="logbox" id="log-${j.id}"></div></details>`;
+        return `<div class="job">${h}</div>`;
+      }).join('');
+    }
+    // live logs
+    for(const j of jobs){
+      if(j.status==='running'||j.status==='queued'){
+        const lines=await fetch('/api/log?id='+j.id).then(r=>r.json());
+        const el=$('log-'+j.id);
+        if(el){
+          el.innerHTML=lines.slice(-120).map(l=>
+            `<span class="l-${l.level}">[${l.t}] ${esc(l.msg)}</span>`).join('\n');
+          el.scrollTop=el.scrollHeight;
+        }
+      }
+    }
+    // apks card
+    const apks=await fetch('/api/apks').then(r=>r.json());
+    if(apks.length){
+      $('apkcard').style.display='block';
+      $('apks').innerHTML=apks.map(a=>
+        `<a class="apklink" href="/download?path=${encodeURIComponent(a.path)}">
+         📱 ${esc(a.name)}<span class="sz">${a.size_mb} MB · ${esc((a.mtime||'').slice(0,16))}</span></a>`).join('');
+    } else $('apkcard').style.display='none';
+    // token dot
+    checkToken();
+  }catch(e){}
+}
+refresh(); setInterval(refresh,4000);
+
+function toast(m){const t=document.createElement('div');
+  t.textContent=m;t.style.cssText='position:fixed;bottom:26px;left:50%;transform:translateX(-50%);'+
+   'background:#161d33;border:1px solid var(--edge2);padding:11px 22px;border-radius:12px;'+
+   'font-size:.83rem;z-index:99;box-shadow:0 8px 30px rgba(0,0,0,.5)';
+  document.body.appendChild(t);setTimeout(()=>t.remove(),2800);}
+$('repo').addEventListener('keydown',e=>{if(e.key==='Enter')start()});
+</script>
+</body>
+</html>
