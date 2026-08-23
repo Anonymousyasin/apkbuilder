@@ -157,6 +157,14 @@ def create_build_repo(src_repo, tok):
     return dest
 
 
+def resolve_branch(src_repo, tok):
+    """Return the repo's actual default branch."""
+    try:
+        return api("GET", f"/repos/{src_repo}", tok).get("default_branch", "main")
+    except Exception:
+        return "main"
+
+
 def mirror_source(src_repo, dest_repo, branch, tok):
     tmp = TMPDIR / ("apkbuilder-mirror-" + os.urandom(3).hex())
     env = os.environ.copy()
@@ -229,11 +237,22 @@ def download_apks(dest_repo, run_id, tok, outdir):
     for art in items:
         zpath = outdir / f"{art['name']}.zip"
         log(f"Downloading {art['name']} ...")
-        req = urllib.request.Request(
-            f"{API}/repos/{dest_repo}/actions/artifacts/{art['id']}/zip")
-        req.add_header("Authorization", f"Bearer {tok}")
-        with urllib.request.urlopen(req, timeout=600) as r, open(zpath, "wb") as f:
-            shutil.copyfileobj(r, f)
+        ok = False
+        for attempt in range(4):
+            # gh api handles artifact auth correctly (raw urllib gets 401);
+            # stream the zip to disk via subprocess redirect
+            with open(zpath, "wb") as f:
+                r = subprocess.run(
+                    ["gh", "api",
+                     f"/repos/{dest_repo}/actions/artifacts/{art['id']}/zip"],
+                    stdout=f, stderr=subprocess.PIPE)
+            if r.returncode == 0 and zpath.stat().st_size > 0:
+                ok = True
+                break
+            log(f"Download attempt {attempt+1} failed: {r.stderr.decode()[:120]}")
+            time.sleep(10)
+        if not ok:
+            raise RuntimeError("Artifact download failed after retries.")
         with zipfile.ZipFile(zpath) as z:
             z.extractall(outdir / art["name"])
         for apk in (outdir / art["name"]).rglob("*.apk"):
@@ -248,7 +267,9 @@ def download_apks(dest_repo, run_id, tok, outdir):
 
 def build_repo(src_repo, branch_arg="auto", keep=False):
     tok = token()
-    branch = branch_arg if branch_arg != "auto" else default_branch(src_repo, tok)
+    branch = resolve_branch(src_repo, tok)
+    if branch_arg not in ("auto", "", "n", "no", "default", "d"):
+        branch = branch_arg
     log(f"Repo: {src_repo}  Branch: {branch}")
     dest = None
     try:
@@ -301,9 +322,9 @@ def menu():
             url = input("GitHub repo URL or owner/name: ").strip()
             if not url:
                 continue
-            branch = input("Branch [enter = default]: ").strip() or "auto"
+            branch = input("Branch [enter = default]: ").strip()
             keep = input("Keep temporary build repo on GitHub? [y/N]: ").strip().lower() == "y"
-            build_repo(normalize_repo(url), branch, keep)
+            build_repo(normalize_repo(url), branch or "auto", keep)
         elif choice == "2":
             if OUTDIR.exists():
                 apks = sorted(OUTDIR.glob("*.apk"))
