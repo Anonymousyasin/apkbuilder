@@ -1,0 +1,344 @@
+#!/data/data/com.termux/files/usr/bin/env python3
+"""
+╔══════════════════════════════════════════╗
+║   APKBUILDER — Build any Android app     ║
+║   from GitHub, right from your phone/PC  ║
+╚══════════════════════════════════════════╝
+Builds run on GitHub Actions (free for public repos),
+so it works great even on Termux with no Android SDK.
+
+Usage:
+  apkbuilder                 # interactive menu
+  apkbuilder <repo-url>      # one-shot build
+"""
+import base64
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.request
+import urllib.error
+from pathlib import Path
+
+# ── Environment detection ────────────────────────────────────────────
+IS_TERMUX = "com.termux" in os.environ.get("PREFIX", "") or "TERMUX_VERSION" in os.environ
+HOME = Path.home()
+OUTDIR = HOME / "storage" / "downloads" if IS_TERMUX and (HOME / "storage").exists() \
+    else HOME / "apkbuilder" / "apks"
+API = "https://api.github.com"
+
+CYAN, GREEN, RED, YELLOW, BOLD, RESET = (
+    "\033[96m", "\033[92m", "\033[91m", "\033[93m", "\033[1m", "\033[0m")
+
+WORKFLOW_YAML = """name: APK Build
+on:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: nttld/setup-ndk@v1
+        id: ndk
+        with:
+          ndk-version: r27c
+        continue-on-error: true
+      - name: Build debug APKs
+        run: |
+          export ANDROID_HOME=/usr/local/lib/android/sdk
+          if [ -f ./gradlew ] && [ -f ./gradle/wrapper/gradle-wrapper.jar ]; then
+            chmod +x ./gradlew
+            GRADLE="./gradlew"
+          else
+            echo "Wrapper incomplete; using Gradle 8.13 directly"
+            curl -sL https://services.gradle.org/distributions/gradle-8.13-bin.zip -o /tmp/g.zip
+            unzip -q /tmp/g.zip -d /opt
+            GRADLE="/opt/gradle-8.13/bin/gradle"
+          fi
+          $GRADLE assembleDebug --no-daemon --stacktrace || \\
+            $GRADLE assembleRelease --no-daemon --stacktrace
+      - name: Locate and upload APKs
+        run: |
+          mkdir -p apks-out
+          find . -path "*/outputs/apk*" -name "*.apk" -exec cp {} apks-out/ ";" || true
+          ls -la apks-out/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apks
+          path: apks-out/*.apk
+          if-no-files-found: error
+"""
+
+
+# ── Helpers ──────────────────────────────────────────────────────────
+def log(msg):
+    print(f"{CYAN}[apkbuilder]{RESET} {msg}", flush=True)
+
+
+def die(msg):
+    print(f"{RED}[apkbuilder] ERROR:{RESET} {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def gh(*args, capture=True):
+    r = subprocess.run(["gh"] + list(args), capture_output=capture, text=True)
+    if capture and r.returncode != 0:
+        raise RuntimeError(r.stderr.strip() or "gh command failed")
+    return r
+
+
+def token():
+    r = subprocess.run(["gh", "auth", "token"], capture_output=True, text=True)
+    if r.returncode != 0 or not r.stdout.strip():
+        die("Not authenticated with GitHub. Run: gh auth login")
+    return r.stdout.strip()
+
+
+def api(method, path, tok, body=None):
+    req = urllib.request.Request(API + path, method=method)
+    req.add_header("Authorization", f"Bearer {tok}")
+    req.add_header("Accept", "application/vnd.github+json")
+    data = json.dumps(body).encode() if body else None
+    try:
+        with urllib.request.urlopen(req, data=data, timeout=60) as r:
+            payload = r.read()
+            return json.loads(payload) if payload else {}
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"GitHub API {method} {path} -> {e.code}: {e.read().decode()[:200]}")
+
+
+def normalize_repo(url):
+    url = url.strip().rstrip("/").replace(".git", "")
+    m = re.match(r"^(?:https?://)?(?:www\.)?github\.com/([\w.-]+)/([\w.-]+)$", url)
+    if m:
+        return f"{m.group(1)}/{m.group(2)}"
+    if re.match(r"^[\w.-]+/[\w.-]+$", url):
+        return url
+    die(f"Not a recognizable GitHub repo: {url}")
+
+
+def check_deps():
+    missing = [t for t in ("gh", "git") if not shutil.which(t)]
+    if missing:
+        if IS_TERMUX:
+            log(f"Installing missing packages: {', '.join(missing)} (pkg)...")
+            subprocess.run(["pkg", "install", "-y"] + missing)
+        else:
+            die(f"Missing required tools: {', '.join(missing)}. Install them first.")
+
+
+# ── Core build flow ─────────────────────────────────────────────────
+def default_branch(repo, tok):
+    return api("GET", f"/repos/{repo}", tok).get("default_branch", "main")
+
+
+def create_build_repo(src_repo, tok):
+    user = gh("api", "user", "--jq", ".login").stdout.strip()
+    name = src_repo.split("/")[-1]
+    suffix = os.urandom(3).hex()
+    dest = f"{user}/{name}-apkbuild-{suffix}"
+    log(f"Creating build repo {dest} ...")
+    api("POST", "/user/repos", tok,
+        body={"name": f"{name}-apkbuild-{suffix}", "private": False,
+              "description": f"Temporary CI build of {src_repo} (by apkbuilder)"})
+    return dest
+
+
+def mirror_source(src_repo, dest_repo, branch, tok):
+    tmp = Path("/tmp/apkbuilder-mirror") / os.urandom(3).hex()
+    tmp.mkdir(parents=True)
+    env = os.environ.copy()
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    log("Cloning source (shallow)...")
+    subprocess.run(["git", "clone", "--depth", "1", "--branch", branch,
+                    f"https://github.com/{src_repo}.git", str(tmp)],
+                   env=env, check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(tmp), "fetch", "--unshallow"],
+                   env=env, check=False, capture_output=True)
+    subprocess.run(["git", "-C", str(tmp), "remote", "add", "dest",
+                    f"https://x-access-token:{tok}@github.com/{dest_repo}.git"],
+                   check=True, capture_output=True)
+    log("Pushing to your build repo...")
+    for attempt in range(4):
+        r = subprocess.run(["git", "-C", str(tmp), "push", "dest",
+                            f"{branch}:{branch}", "--force"],
+                           env=env, capture_output=True, text=True)
+        if r.returncode == 0:
+            break
+        log(f"Push attempt {attempt+1} failed, retrying...")
+        time.sleep(10)
+    else:
+        raise RuntimeError(f"git push failed: {r.stderr[-300:]}")
+    shutil.rmtree(tmp.parent, ignore_errors=True)
+
+
+def push_workflow(dest_repo, branch, tok):
+    content = base64.b64encode(WORKFLOW_YAML.encode()).decode()
+    api("PUT", f"/repos/{dest_repo}/contents/.github/workflows/apkbuilder.yml",
+        tok, body={"message": "ci: add apkbuilder workflow",
+                   "content": content, "branch": branch})
+
+
+def trigger_and_wait(dest_repo, branch, timeout=3600):
+    log("Dispatching build on GitHub Actions...")
+    for _ in range(6):
+        r = gh("api", "-X", "POST",
+               f"/repos/{dest_repo}/actions/workflows/apkbuilder.yml/dispatches",
+               "-f", f"ref={branch}", capture=False)
+        if r.returncode == 0:
+            break
+        time.sleep(15)
+    else:
+        raise RuntimeError("Could not dispatch workflow (API propagation?)")
+    time.sleep(10)
+    start = time.time()
+    run_id = None
+    while time.time() - start < timeout:
+        runs = gh("api", f"/repos/{dest_repo}/actions/runs?event=workflow_dispatch&per_page=1",
+                  "--jq", ".workflow_runs[0] | [.id,.status,.conclusion] | @tsv").stdout
+        run_id, status, concl = (runs.strip().split("\t") + [""])[:3]
+        log(f"Run {run_id}: {status}" + (f" / {concl}" if concl else ""))
+        if status == "completed":
+            return run_id, concl
+        time.sleep(20)
+    raise RuntimeError("Timed out waiting for the build.")
+
+
+def download_apks(dest_repo, run_id, tok, outdir):
+    arts = api("GET", f"/repos/{dest_repo}/actions/runs/{run_id}/artifacts", tok)
+    items = arts.get("artifacts", [])
+    if not items:
+        raise RuntimeError("No artifacts produced.")
+    outdir.mkdir(parents=True, exist_ok=True)
+    import zipfile
+    saved = []
+    for art in items:
+        zpath = outdir / f"{art['name']}.zip"
+        log(f"Downloading {art['name']} ...")
+        req = urllib.request.Request(
+            f"{API}/repos/{dest_repo}/actions/artifacts/{art['id']}/zip")
+        req.add_header("Authorization", f"Bearer {tok}")
+        with urllib.request.urlopen(req, timeout=600) as r, open(zpath, "wb") as f:
+            shutil.copyfileobj(r, f)
+        with zipfile.ZipFile(zpath) as z:
+            z.extractall(outdir / art["name"])
+        for apk in (outdir / art["name"]).rglob("*.apk"):
+            final = outdir / apk.name
+            shutil.move(str(apk), final)
+            mb = final.stat().st_size / 1e6
+            log(f"{GREEN}APK ready: {final} ({mb:.1f} MB){RESET}")
+            saved.append(final)
+        zpath.unlink(missing_ok=True)
+    return saved
+
+
+def build_repo(src_repo, branch_arg="auto", keep=False):
+    tok = token()
+    branch = branch_arg if branch_arg != "auto" else default_branch(src_repo, tok)
+    log(f"Repo: {src_repo}  Branch: {branch}")
+    dest = None
+    try:
+        dest = create_build_repo(src_repo, tok)
+        mirror_source(src_repo, dest, branch, tok)
+        push_workflow(dest, branch, tok)
+        run_id, concl = trigger_and_wait(dest, branch)
+        if concl != "success":
+            raise RuntimeError(
+                f"Build failed ({concl}). Logs: https://github.com/{dest}/actions/runs/{run_id}")
+        results = download_apks(dest, run_id, tok, OUTDIR)
+        print()
+        log(f"{BOLD}{GREEN}Done! Installable APK(s):{RESET}")
+        for p in results:
+            print(f"  {GREEN}{p}{RESET}  ({p.stat().st_size/1e6:.1f} MB)")
+        return True
+    except Exception as e:
+        print(f"{RED}[apkbuilder] ERROR:{RESET} {e}", file=sys.stderr)
+        return False
+    finally:
+        if dest and not keep:
+            log("Cleaning up temporary repo (best-effort)...")
+            subprocess.run(["gh", "repo", "delete", dest, "--yes"], capture_output=True)
+
+
+# ── Interactive menu ─────────────────────────────────────────────────
+def banner():
+    print(f"""{CYAN}{BOLD}
+╔══════════════════════════════════════════════╗
+║        🛠  A P K B U I L D E R  📱            ║
+║   Build any open-source Android app from     ║
+║   GitHub — powered by GitHub Actions CI      ║
+╚══════════════════════════════════════════════╝{RESET}""")
+
+
+def menu():
+    banner()
+    if IS_TERMUX:
+        print(f"{GREEN}Termux detected — APKs save to shared Downloads.{RESET}")
+    while True:
+        print(f"""
+{BOLD}Main Menu{RESET}
+  {YELLOW}1.{RESET} 🔨 Build an APK from a GitHub repo
+  {YELLOW}2.{RESET} 📂 List previously built APKs
+  {YELLOW}3.{RESET} 🔑 Check GitHub login status
+  {YELLOW}4.{RESET} ⚙  Settings / info (output dir, how it works)
+  {YELLOW}5.{RESET} 🚪 Exit""")
+        choice = input(f"{BOLD}Choose [1-5]:{RESET} ").strip()
+        if choice == "1":
+            url = input("GitHub repo URL or owner/name: ").strip()
+            if not url:
+                continue
+            branch = input("Branch [enter = default]: ").strip() or "auto"
+            keep = input("Keep temporary build repo on GitHub? [y/N]: ").strip().lower() == "y"
+            build_repo(normalize_repo(url), branch, keep)
+        elif choice == "2":
+            if OUTDIR.exists():
+                apks = sorted(OUTDIR.glob("*.apk"))
+                if apks:
+                    print(f"\n{BOLD}APKs in {OUTDIR}:{RESET}")
+                    for i, a in enumerate(apks, 1):
+                        print(f"  {i}. {a.name}  ({a.stat().st_size/1e6:.1f} MB)")
+                else:
+                    print("No APKs built yet.")
+            else:
+                print("No APKs built yet.")
+        elif choice == "3":
+            r = subprocess.run(["gh", "auth", "status"], capture_output=True, text=True)
+            print(r.stdout or r.stderr)
+        elif choice == "4":
+            print(f"""
+Output directory : {OUTDIR}
+Build method     : GitHub Actions (free for public repos)
+Needs installed  : gh, git {'(auto-installable via pkg on Termux)' if IS_TERMUX else ''}
+Flow             : mirror source → temp repo → CI build → download APK → cleanup""")
+        elif choice == "5":
+            print("Bye! 👋")
+            sys.exit(0)
+        else:
+            print("Invalid choice.")
+
+
+def main():
+    check_deps()
+    if len(sys.argv) > 1 and sys.argv[1] not in ("-h", "--help"):
+        keep = "--keep-repo" in sys.argv
+        args = [a for a in sys.argv[1:] if not a.startswith("--")]
+        build_repo(normalize_repo(args[0]), keep=keep)
+    else:
+        if len(sys.argv) > 1:  # --help
+            print(__doc__)
+        else:
+            try:
+                menu()
+            except KeyboardInterrupt:
+                print("\nBye! 👋")
+
+
+if __name__ == "__main__":
+    main()
