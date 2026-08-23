@@ -458,7 +458,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         u = urlparse(self.path)
         if u.path == "/" or u.path == "/index.html":
-            self._send(200, HTML.replace("__OUTDIR__", str(OUTDIR)),
+            self._send(200, HTML.replace("__OUTDIR__", json.dumps(str(OUTDIR))),
                        "text/html; charset=utf-8")
         elif u.path == "/api/jobs":
             with JOBS_LOCK:
