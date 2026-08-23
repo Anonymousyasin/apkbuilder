@@ -255,7 +255,7 @@ def run_build(job):
         if not has_gradle:
             L("⚠ No build.gradle found at top level — CI will likely fail.", "warn")
 
-        # ── create temp repo & upload files via Contents API (no git needed) ──
+        # ── create temp repo & push source via git (single resilient op) ──
         suffix = uuid.uuid4().hex[:6]
         repo_name = f"{name}-build-{suffix}"
         dest = f"{user}/{repo_name}"
@@ -265,43 +265,45 @@ def run_build(job):
             "description": f"apkbuilder-web build of {job['repo']}"})
         job["run_url"] = f"https://github.com/{dest}/actions"
 
-        files = []
-        for root, dirs, fnames in os.walk(workdir):
-            dirs[:] = [d for d in dirs if d not in (".git", "build", ".gradle")]
-            for fn in fnames:
-                fp = Path(root) / fn
-                rel = fp.relative_to(workdir).as_posix()
-                if fp.stat().st_size <= 3 * 1024 * 1024:
-                    files.append((rel, fp))
-        total = len(files)
-        L(f"Uploading {total} files to temp repo...")
-        for i, (rel, fp) in enumerate(files, 1):
-            content = base64.b64encode(fp.read_bytes()).decode()
-            body = {"message": f"add {rel}", "content": content, "branch": branch}
-            ok = False
-            for attempt in range(3):
-                try:
-                    gh_api("PUT", f"/repos/{dest}/contents/"
-                           + urllib.request.pathname2url(rel), tok, body)
-                    ok = True; break
-                except Exception as e:
-                    if "422" in str(e):  # already exists from auto_init README? overwrite needs sha
-                        try:
-                            existing = gh_api("GET",
-                                f"/repos/{dest}/contents/" + urllib.request.pathname2url(rel), tok)
-                            body["sha"] = existing["sha"]
-                            gh_api("PUT", f"/repos/{dest}/contents/"
-                                   + urllib.request.pathname2url(rel), tok, body)
-                            ok = True; break
-                        except Exception:
-                            pass
-                    time.sleep(3)
-            if not ok:
-                L(f"skip {rel} (upload failed)", "warn")
-            if i % 10 == 0:
-                L(f"  {i}/{total} uploaded")
+        # commit local state (works for both gh-clone and zip sources)
+        def git(*args, **kw):
+            r = subprocess.run(["git", "-C", str(workdir)] + list(args),
+                               env=env, capture_output=True, text=True,
+                               timeout=kw.pop("timeout", 300))
+            if kw.get("check", True) and r.returncode != 0:
+                raise RuntimeError(f"git {' '.join(args)}: "
+                                   + (r.stderr or "").strip()[-200:])
+            return r.stdout
 
-        # add workflow file
+        git("init", "-b", branch, check=False)
+        git("config", "user.email", "apkbuilder-web@localhost")
+        git("config", "user.name", "apkbuilder-web")
+        # orphan commit: push only the tree, no upstream history needed
+        git("checkout", "--orphan", "sparta-snapshot", check=False)
+        git("add", "-A")
+        git("commit", "-m", "source snapshot for cloud build", check=False)
+        if not git("log", "-1", "--oneline", check=False).strip():
+            raise RuntimeError("nothing to build — no files?")
+
+        git("remote", "remove", "cloud", check=False)
+        git("remote", "add", "cloud",
+            f"https://x-access-token:{tok}@github.com/{dest}.git")
+
+        L("Pushing source to temp repo (single git push)...")
+        pushed = False
+        for attempt in range(1, 5):
+            r = subprocess.run(
+                ["git", "-C", str(workdir), "push", "cloud",
+                 f"sparta-snapshot:{branch}", "--force"],
+                env=env, capture_output=True, text=True, timeout=600)
+            if r.returncode == 0:
+                pushed = True; break
+            L(f"push attempt {attempt} failed: {(r.stderr or '').strip()[-140:]}", "warn")
+            time.sleep(8)
+        if not pushed:
+            raise RuntimeError("git push failed after retries — check connection")
+
+        # add workflow file via API (tiny, reliable)
         wf = base64.b64encode(WORKFLOW_YAML.encode()).decode()
         gh_api("PUT", f"/repos/{dest}/contents/.github/workflows/build.yml", tok, {
             "message": "ci: apkbuilder-web workflow", "content": wf, "branch": branch})
