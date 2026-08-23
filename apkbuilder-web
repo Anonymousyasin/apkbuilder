@@ -123,6 +123,19 @@ def jlog(job, msg, level="info"):
 
 
 # ─────────────────────────── github ─────────────────────────────────
+class _NoAuthRedirect(urllib.request.HTTPRedirectHandler):
+    """GitHub redirects artifact downloads to S3; forwarding the
+    Authorization header there causes a 401."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None:
+            new.headers.pop("Authorization", None)
+        return new
+
+
+_opener = urllib.request.build_opener(_NoAuthRedirect)
+
+
 def gh_api(method, path, tok, body=None, raw=False):
     req = urllib.request.Request(API + path, method=method)
     req.add_header("Authorization", f"Bearer {tok}")
@@ -133,7 +146,7 @@ def gh_api(method, path, tok, body=None, raw=False):
         data = (body if isinstance(body, bytes) else json.dumps(body).encode())
         req.add_header("Content-Type", "application/json")
     try:
-        with urllib.request.urlopen(req, data=data, timeout=60) as r:
+        with _opener.open(req, data=data, timeout=60) as r:
             payload = r.read()
             return payload if raw else (json.loads(payload) if payload else {})
     except urllib.error.HTTPError as e:
@@ -350,7 +363,7 @@ def run_build(job):
                     req = urllib.request.Request(
                         f"{API}/repos/{dest}/actions/artifacts/{art['id']}/zip")
                     req.add_header("Authorization", f"Bearer {tok}")
-                    with urllib.request.urlopen(req, timeout=600) as r, \
+                    with _opener.open(req, timeout=600) as r, \
                             open(zpath, "wb") as f:
                         shutil.copyfileobj(r, f)
                     if zpath.stat().st_size > 1000:
